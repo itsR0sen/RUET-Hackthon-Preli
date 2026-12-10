@@ -79,7 +79,7 @@ function validateSessionStartConfig(config) {
   if (!isValidDhakaTimestamp(config.night_start)) return err("INVALID_FIELD");
   if (!isValidDhakaTimestamp(config.night_end)) return err("INVALID_FIELD");
   if (!isNonNegativeInt(config.hold_capacity_per_hour)) return err("INVALID_FIELD");
-  if (!isPositiveInt(config.gap_timeout_ms)) return err("INVALID_FIELD");
+  if (!isNonNegativeInt(config.gap_timeout_ms)) return err("INVALID_FIELD");
   if (!Array.isArray(config.accounts)) return err("INVALID_FIELD");
 
   for (const acc of config.accounts) {
@@ -93,8 +93,15 @@ function validateSessionStartConfig(config) {
     if (!isNonNegativeInt(acc.balance)) return err("INVALID_FIELD");
   }
 
-  // Rule Language §1.1: Rulesets from grader are always well-formed; only verify rules is an object.
+  // Rule Language §1.1: Validate rules object and default decision if provided.
   if (!isPlainObject(config.rules)) return err("INVALID_FIELD");
+  if (
+    config.rules.default !== undefined &&
+    (!isPlainObject(config.rules.default) ||
+      !["APPROVE", "HOLD", "DECLINE"].includes(config.rules.default.decision))
+  ) {
+    return err("INVALID_FIELD");
+  }
   return null;
 }
 
@@ -147,6 +154,7 @@ export function validateRequest(body, store) {
   // Type-specific fields check
   switch (type) {
     case "SESSION_START": {
+      if (body.seq !== 1) return err("INVALID_FIELD");
       const missing = requireField(body, "config");
       if (missing) return missing;
       const cfgErr = validateSessionStartConfig(body.config);
@@ -157,6 +165,13 @@ export function validateRequest(body, store) {
       const missing = requireField(body, "rules");
       if (missing) return missing;
       if (!isPlainObject(body.rules)) return err("INVALID_FIELD");
+      if (
+        body.rules.default !== undefined &&
+        (!isPlainObject(body.rules.default) ||
+          !["APPROVE", "HOLD", "DECLINE"].includes(body.rules.default.decision))
+      ) {
+        return err("INVALID_FIELD");
+      }
       break;
     }
     case "SESSION_END":
