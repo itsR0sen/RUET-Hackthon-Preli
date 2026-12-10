@@ -2,6 +2,8 @@
 
 **Byte City AI Hackathon · RUET CSE Fest 2K27 — Mission 01 (Online Preliminary)**
 
+> **Live Deployment:** `https://ruet-hackthon-preli-production-822b6861.up.railway.app` (`GET /health`, `POST /decide`)
+
 Night Watch is a real-time, stateful HTTP fraud decision engine built for **Byte City Bank**. It ingests streams of simulated banking night events over `POST /decide`, compiles live natural-English fraud rulesets into exact executable ASTs on the fly, maintains strict per-session sequence ordering and account ledger consistency under concurrent rush-hour bursts and unreliable network delivery, and synchronously returns exact decisions within an 8-second per-request SLA.
 
 ---
@@ -169,12 +171,12 @@ Every event carries the required **envelope**:
   "actions": [],
   "balance_after": 65000,
   "facts": {
-    "f.mins_since_sim_swap": 25,
+    "f.mins_since_sim_swap": 15,
     "counterparty.is_new": true,
     "f.out_count_10m": 0,
     "f.failed_logins_45m": 2
   },
-  "explanation": "HOLD by R-ATO-03 (ACCOUNT_TAKEOVER); facts: f.mins_since_sim_swap=25, counterparty.is_new=true, f.out_count_10m=0, f.failed_logins_45m=2."
+  "explanation": "HOLD by R-ATO-03 (ACCOUNT_TAKEOVER); facts: f.mins_since_sim_swap=15, counterparty.is_new=true, f.out_count_10m=0, f.failed_logins_45m=2."
 }
 ```
 
@@ -212,7 +214,7 @@ All errors return `{"error":"<CODE>"}` with the exact HTTP status code:
 |---:|---|---|---|
 | `400` | `MALFORMED_JSON` | Body is invalid JSON, not a plain JSON object (e.g., array/primitive/null), or exceeds body limit. | No state mutation; does **not** consume `seq` turn. |
 | `400` | `MISSING_FIELD` | A required envelope, nested block, or type-specific field is absent or `null` (except `counterparty.first_seen`, where the key is required and `null` is allowed; and optional `memo`). | No state mutation; does **not** consume `seq` turn. |
-| `400` | `INVALID_FIELD` | Wrong JSON type or invalid value (non-positive/non-integer `amount` or `seq`, invalid enum, malformed timestamp/calendar date, etc.). | No state mutation; does **not** consume `seq` turn. |
+| `400` | `INVALID_FIELD` | Wrong JSON type or invalid value (non-positive/non-integer `amount` or `seq`, `SESSION_START` with `seq !== 1`, `received_at < ts`, non-increasing `ts` for a higher `seq`, invalid `rules.default.decision`, invalid enum, malformed timestamp/calendar date, etc.). | No state mutation; does **not** consume `seq` turn. |
 | `400` | `UNKNOWN_TYPE` | `type` is not one of the 15 supported event types. | No state mutation; does **not** consume `seq` turn. |
 | `400` | `UNKNOWN_SESSION` | `session_id` has not received a valid `SESSION_START` yet. | No state mutation; does **not** consume `seq` turn. |
 | `400` | `UNKNOWN_ACCOUNT` | Money event's `account_id` (or `counterparty.account_id` on an `INTERNAL` transfer) is not in `config.accounts`. | No state mutation; does **not** consume `seq` turn. |
@@ -260,18 +262,19 @@ When `SESSION_START` or `RULES_UPDATE` arrives, disabled rules (`enabled: false`
 1. **Zero-Latency Cache & Coalescing (`src/compiler/ruleCompiler.js`):**
    - `ruleTextCache`: Exact rule texts already compiled return immediately in `0ms`.
    - `inFlightCompiles`: Concurrent sessions compiling the same rule text await the same Promise instead of duplicating API calls.
-2. **Parallel Multi-Provider LLM Race (`src/compiler/providers.js`):**
-   - Races up to 3 configured LLM providers simultaneously via `Promise.any`, bounded by a single `AbortController` timeout (`LLM_TOTAL_BUDGET_MS`, default `5500ms`) to guarantee the 8-second request limit:
+2. **Batched & Parallel Multi-Provider LLM Race (`src/compiler/ruleCompiler.js`, `src/compiler/providers.js`):**
+   - **Batched Ruleset Compilation:** When 2 or more uncached enabled rules arrive in `SESSION_START` or `RULES_UPDATE`, `compileRuleBatch()` uses `BATCH_COMPILER_SYSTEM_PROMPT` to compile them in a single parallel LLM race (`{"rules": [...]}`), capped at `min(LLM_TOTAL_BUDGET_MS, 4500ms)` to stay well under provider TPM limits. If a batch fails or times out, uncompiled rules automatically fall back to per-rule compilation and then the deterministic fallback parser.
+   - Races up to 3 configured LLM providers simultaneously via `Promise.any`, bounded by a single `AbortController` timeout (`LLM_TOTAL_BUDGET_MS`, `4000ms` code default; `5500ms` in `.env.example`) to guarantee the 8-second request limit:
      - **Gemini:** `gemini-3.6-flash` (`thinkingLevel: MINIMAL`, `temperature: 0`, `responseMimeType: "application/json"`)
      - **Groq Slot A:** `qwen/qwen3.8-27b` (`temperature: 0`, `response_format: { type: "json_object" }`)
      - **Groq Slot B:** `openai/gpt-oss-120b` (`temperature: 0`, `response_format: { type: "json_object" }`)
-   - The system prompt (`src/compiler/keywordCatalog.js`) embeds the full Keyword Table, exact `{N}` window allowlists, all *Rule Language §1.7* wording rules (strict boundaries, strict types, negation, lists, empty lists, intentionally undefined facts), and few-shot examples.
+   - The system prompts (`src/compiler/keywordCatalog.js`) embed the full Keyword Table, exact `{N}` window allowlists, all *Rule Language §1.7* wording rules (strict boundaries, strict types, negation, lists, empty lists, intentionally undefined facts), and few-shot examples.
    - As soon as the first provider returns valid JSON passing `validateAst()`, it wins and all slower in-flight provider requests are aborted immediately.
    - **Adaptive Circuit Breaker:** Providers returning `401`/`403`/`404` or `429` with `limit: 0` are permanently disabled for the process lifetime; transient `429` enters a `15s` cooldown and `503` enters a `5s` cooldown.
 3. **AST Validator (`src/compiler/astValidator.js`):**
    - Verifies condition grammar (`all`, `any`, `not`, leaf `{fact, op, value}`), nesting bounds, operator allowlist, strict operand types (integers for numeric ops, arrays for `in`/`not_in`, string arrays for `contains_any`), valid `then.decision`, `then.reason`, `then.freeze` (only `true` on `DECLINE`), and boolean `stop`.
 4. **Deterministic Fallback Parser (`src/compiler/fallbackParser.js`):**
-   - If all LLM providers fail, time out, or no API keys are configured, a deterministic parser built directly on *Rule Language §1.7 & §2* parses outcome clauses, boolean grouping, masked quoted literals/lists, enum shorthands, and all 49 features.
+   - If all LLM providers fail, time out, or no API keys are configured, a deterministic parser built directly on *Rule Language §1.7 & §2* parses outcome clauses, boolean grouping, masked quoted literals/lists, enum shorthands, all 36 `event.*` fields, built-in fact phrasings (`confirmed_fraud`, `first_seen_days`, `geo_is_home`, `is_new`), and all 49 features—giving strict precedence to `equals` / `is equal to` over bare `is` so inner `"is"` clauses never mis-split.
    - Only if both the LLM race and deterministic fallback fail does the service emit `422 {"error":"COMPILATION_FAILED"}`.
 
 ### Strict Evaluation Semantics (`src/engine/ruleEvaluator.js`)
@@ -344,9 +347,9 @@ Handled in `src/sequencer.js` and `src/utils/canonicalJson.js`:
 │   │   ├── featureDefs.js         # Declarative definitions for all 49 f.* features
 │   │   └── featureEngine.js       # Event field resolver, feature aggregator, response.facts builder
 │   ├── compiler/
-│   │   ├── ruleCompiler.js        # Global rule-text cache, parallel LLM race, deterministic fallback
+│   │   ├── ruleCompiler.js        # Global rule-text cache, batched + per-rule parallel LLM race, fallback
 │   │   ├── providers.js           # Gemini & Groq HTTP clients + circuit breaker
-│   │   ├── keywordCatalog.js      # Compiler system prompt with full §1.7 conventions & §2 keyword table
+│   │   ├── keywordCatalog.js      # Single & batch compiler prompts with full §1.7 conventions & §2 keyword table
 │   │   ├── astValidator.js        # Strict compiled AST schema & type validator
 │   │   └── fallbackParser.js      # Deterministic §1.7/§2 rule-based English parser fallback
 │   └── utils/
@@ -381,7 +384,7 @@ Copy `.env.example` to `.env` and configure your provider API keys:
 | `GROQ_API_KEY_A` | *(falls back to `GROQ_API_KEY`)* | Optional dedicated Groq API key for Slot A. |
 | `GROQ_API_KEY_B` | *(falls back to `GROQ_API_KEY`)* | Optional dedicated Groq API key for Slot B. |
 | `GROQ_BASE_URL` | `https://api.groq.com` | Optional Groq API base URL override. |
-| `LLM_TOTAL_BUDGET_MS` | `5500` | Hard timeout budget (ms) for the parallel LLM race before falling back to the deterministic parser. |
+| `LLM_TOTAL_BUDGET_MS` | `4000` (`5500` in `.env.example`) | Hard timeout budget (ms) for the parallel LLM race before falling back to the deterministic parser. |
 
 > **Note:** If no LLM API keys are configured, the service automatically runs using the deterministic fallback parser (`src/compiler/fallbackParser.js`).
 
@@ -459,6 +462,13 @@ docker run -p 3000:3000 --env-file .env night-watch
 ```
 
 ### Railway
+
+**Live Service URL:** `https://ruet-hackthon-preli-production-822b6861.up.railway.app`
+
+```bash
+curl -s https://ruet-hackthon-preli-production-822b6861.up.railway.app/health
+# -> {"status":"ok"}
+```
 
 `railway.json` is pre-configured for the 48-hour evaluation window:
 
