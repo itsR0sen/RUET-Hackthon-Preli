@@ -173,7 +173,7 @@ async function compileRuleText(text, providers, budgetMs) {
  */
 export function createRuleCompiler(env = process.env) {
   const providers = buildProviders(env);
-  const budgetMs = Number(env.LLM_TOTAL_BUDGET_MS) > 0 ? Number(env.LLM_TOTAL_BUDGET_MS) : 5500;
+  const budgetMs = Number(env.LLM_TOTAL_BUDGET_MS) > 0 ? Number(env.LLM_TOTAL_BUDGET_MS) : 4000;
 
   if (providers.length === 0) {
     console.warn("[compiler] No LLM API keys configured; using deterministic fallback parser only.");

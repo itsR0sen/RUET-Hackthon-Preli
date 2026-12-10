@@ -21,10 +21,10 @@ function maskQuotesParensAndLists(text) {
   // Case-sensitive item matching ensures lowercase English words of the next clause (e.g. ", and the amount")
   // are never swallowed into the list!
   const lists = [];
-  const listItem = "(?:(?:the\\s+(?:string\\s+__Q\\d+__|number\\s+-?\\d+))|__Q\\d+__|-?\\d+|\\b(?:true|false)\\b|\\b[A-Z][A-Z0-9_+-]{1,}\\b)";
+  const listItem = "(?:(?:sent\\s+(?:by|via|over)\\s+(?:NPSB|BEFTN|RTGS|INTERNAL))|point\\s+of\\s+sale|(?:the\\s+(?:string\\s+__Q\\d+__|number\\s+-?\\d+))|__Q\\d+__|-?\\d+|\\b(?:true|false)\\b|\\b[A-Z][A-Z0-9_+-]{1,}\\b)";
   const listSep = "(?:\\s*,\\s*(?:(?:or|and)\\s+)?|\\s+(?:or|and)\\s+)";
   const listRe = new RegExp(
-    `\\b([Cc]ontains\\s+any\\s+of\\s+these,\\s*ignoring\\s+case:|[Ii]s\\s+(?:one|none)\\s+of(?:\\s+these)?:?)\\s+(an\\s+empty\\s+list\\s+of\\s+values[^;.]*|${listItem}(?:${listSep}${listItem})*)`,
+    `\\b([Cc]ontains\\s+any\\s+of(?:\\s+these,\\s*ignoring\\s+case:)?|[Ii]s\\s+(?:one|none)\\s+of(?:\\s+these)?:?)\\s+(an\\s+empty\\s+list\\s+of\\s+values(?:,\\s*which\\s+is\\s+(?:always|never)\\s+true)?|${listItem}(?:${listSep}${listItem})*)`,
     "g"
   );
   masked = masked.replace(listRe, (_, opPrefix, listBody) => {
@@ -59,9 +59,20 @@ function parseLiteral(raw, quotes) {
   const qMatch = /^__Q(\d+)__$/.exec(s);
   if (qMatch) return quotes[Number(qMatch[1])];
 
+  const railShort = /^sent\s+(?:by|via|over)\s+(NPSB|BEFTN|RTGS|INTERNAL)$/i.exec(s);
+  if (railShort) return railShort[1].toUpperCase();
+  if (/^internal\s+transfer$/i.test(s)) return "INTERNAL";
+  if (/^transfer$/i.test(s)) return "TRANSFER";
+  if (/^mfs\s+cash-?out$/i.test(s)) return "MFS_CASHOUT";
+  if (/^card\s+payment$/i.test(s)) return "CARD_TXN";
+  if (/^bill\s+payment$/i.test(s)) return "BILL_PAY";
+  if (/^point\s+of\s+sale$/i.test(s)) return "POS";
+
   if (/^true$/i.test(s)) return true;
   if (/^false$/i.test(s)) return false;
-  if (/^-?\d+$/.test(s)) return Number(s);
+
+  const numUnit = /^(-?\d+)(?:\s+(?:Taka|minutes?|days?|times?))?$/i.exec(s);
+  if (numUnit) return Number(numUnit[1]);
 
   return s.replace(/^["']|["']$/g, "");
 }
@@ -141,7 +152,7 @@ function matchFact(subjectText) {
   if (/successful\s*log\s*in|logged\s*in/.test(t) && /minutes?\s*ago|since/.test(t)) return "f.mins_since_login";
   if (/outgoing\s*payment/.test(t) && /minutes?\s*ago|since/.test(t)) return "f.mins_since_out";
 
-  if (/reset\s*method/.test(t) && /latest|last|earlier|previous/.test(t)) return "f.last_reset_method";
+  if (/(?:reset\s*method|\bmethod\b.*password\s*reset)/.test(t) && /latest|last|earlier|previous/.test(t)) return "f.last_reset_method";
   if (/new\s*device/.test(t) && /latest|last|device\s*change/.test(t)) return "f.new_device";
   if (/memo/.test(t) && /latest|last|earlier|previous/.test(t) && /mfs|cash-?out/.test(t)) return "f.last_out_memo";
   if (/memo/.test(t) && /latest|last|earlier|previous/.test(t) && /transfer/.test(t)) return "f.last_memo";
@@ -186,11 +197,11 @@ function matchFact(subjectText) {
       if (win === 10) return "f.cashouts_10m";
     }
 
-    if (/(different|distinct).*?(account|sender|payer)/.test(t) && /payee/.test(t)) {
+    if (/(different|distinct).*?(account|sender|payer)/.test(t) && /payee|counterparty/.test(t)) {
       if (win === 15) return "f.senders_15m";
       if (win === 30) return "f.cp_senders_30m";
       if (win === 60) {
-        return /does not count/.test(t) ? "f.payers_60m" : "f.senders_to_cp_60m";
+        return /does not count|excluding\s+this\s+event/.test(t) ? "f.payers_60m" : "f.senders_to_cp_60m";
       }
     }
 
@@ -207,7 +218,7 @@ function matchFact(subjectText) {
       if ([20, 30, 45, 60].includes(win)) return `f.failed_logins_${win}m`;
     }
 
-    if (/sum|total/.test(t) && /never paid|new payee|first_seen/.test(t) && win === 90) return "f.out_new_sum_90m";
+    if (/sum|total/.test(t) && /never paid|new payee|first[\s_]seen|__inner_new_payee__/.test(t) && win === 90) return "f.out_new_sum_90m";
     if (/largest|max/.test(t) && /transfer/.test(t) && win === 60) return "f.tr_max_60m";
 
     return "unknown.window_feature";
@@ -217,20 +228,31 @@ function matchFact(subjectText) {
   if (/available\s*balance|account\s*balance/.test(t)) return "account.balance";
   if (/dhaka\s*hour|hour\s*(?:in|of)\s*dhaka|hour\s*when/.test(t)) return "txn.hour";
   if (/percentage\s*of.*monthly|amount.*monthly\s*average/.test(t)) return "txn.amount_pct_of_monthly_avg";
-  if (/home\s*(?:city|district|geo)|usual\s*city/.test(t) && /same|match|is\s*the|whether/.test(t)) return "txn.geo_is_home";
-  if (/confirmed\s+(?:(?:this|the)\s+payee\s+)?(?:as\s+a\s+)?fraud/i.test(t)) return "counterparty.confirmed_fraud";
+  if (/home\s*(?:city|district|geo|location)|usual\s*city/.test(t) && /same|match|is\s*the|whether/.test(t)) return "txn.geo_is_home";
+  if (/confirmed\s+(?:(?:this|the)\s+payee\s+)?(?:as\s+a?\s*)?fraud/i.test(t)) return "counterparty.confirmed_fraud";
   if (/added.*beneficiary|beneficiary.*minutes/.test(t)) return "counterparty.mins_since_beneficiary_add";
-  if (/days\s*ago.*first\s*paid|first\s*paid.*days/.test(t)) return "counterparty.first_seen_days";
+  if (/calendar\s*days.*first\s*paid|days\s*(?:ago|in\s*dhaka)?\s*(?:since.*)?first\s*paid|first\s*paid.*days/.test(t)) return "counterparty.first_seen_days";
   if (/whether\s*(?:the\s*)?payee\s*is\s*new|never\s*paid\s*before|payee\s+is\s+new/i.test(t)) return "counterparty.is_new";
 
   // --- Event fields ---
+  if (/\bevent\s*type\b/.test(t)) return "event.type";
+  if (/average\s*monthly\s*outgoing/.test(t)) return "event.customer.avg_monthly_out";
   if (/\bamount\b/.test(t)) return "event.amount";
   if (/\bsegment\b/.test(t)) return "event.customer.segment";
   if (/\bage\s*band\b/.test(t)) return "event.customer.age_band";
   if (/account\s*age/.test(t)) return "event.customer.account_age_days";
-  if (/last\s*active|inactive\s*days/.test(t)) return "event.customer.last_active_days";
-  if (/average\s*monthly\s*outgoing/.test(t)) return "event.customer.avg_monthly_out";
-  if (/home\s*(?:city|district|geo)/.test(t)) return "event.customer.home_geo";
+  if (/last\s*active|last\s*activity|inactive\s*days/.test(t)) return "event.customer.last_active_days";
+  if (/home\s*(?:city|district|geo|location)/.test(t)) return "event.customer.home_geo";
+  if (/\bcustomer\s*id\b/.test(t)) return "event.customer.id";
+  if (/payee['’]?s?\s*account/.test(t)) return "event.counterparty.account_id";
+  if (/payee['’]?s?\s*bank/.test(t)) return "event.counterparty.bank";
+  if (/payee['’]?s?\s*name/.test(t)) return "event.counterparty.name";
+  if (/date.*first\s*paid/.test(t)) return "event.counterparty.first_seen";
+  if (/\baccount\s*id\b/.test(t)) return "event.account_id";
+  if (/\bcard\s*id\b/.test(t)) return "event.card_id";
+  if (/\bdevice\s*id\b/.test(t)) return "event.device_id";
+  if (/\bmfs\s*agent\s*id\b|\bagent\s*id\b/.test(t)) return "event.agent_id";
+  if (/\bmerchant\s*id\b/.test(t)) return "event.merchant.id";
   if (/\brail\b/.test(t)) return "event.rail";
   if (/\bmemo\b/.test(t)) return "event.memo";
   if (/merchant.*category|category.*merchant/.test(t)) return "event.merchant.category";
@@ -238,11 +260,8 @@ function matchFact(subjectText) {
   if (/entry\s*mode/.test(t)) return "event.entry_mode";
   if (/biller\s*category/.test(t)) return "event.biller_category";
   if (/source\s*country/.test(t)) return "event.source_country";
-  if (/payee['’]?s?\s*bank/.test(t)) return "event.counterparty.bank";
-  if (/payee['’]?s?\s*name/.test(t)) return "event.counterparty.name";
-  if (/payee['’]?s?\s*account/.test(t)) return "event.counterparty.account_id";
   if (/reset\s*method/.test(t)) return "event.method";
-  if (/city\s*or\s*district|\bgeo\b/.test(t)) return "event.geo";
+  if (/city\s*or\s*district|event\s*location|\bgeo\b/.test(t)) return "event.geo";
 
   return "unknown.unmapped";
 }
@@ -296,14 +315,17 @@ function parseLeaf(maskedClause, quotes, parens, lists) {
   }
 
   if (
-    /\bconfirmed\s+(?:(?:this|the)\s+payee\s+)?(?:as\s+a\s+)?fraudster\b/i.test(fullReadable) &&
-    !/\b(?:equals|is\s+equal\s+to|is\s+not|true|false)\b/i.test(fullReadable)
+    /\bconfirmed\s+(?:(?:this|the)\s+payee\s+)?(?:as\s+(?:a\s+)?)?fraud(?:ster|ulent)\b/i.test(fullReadable) &&
+    !/\b(?:equals|is\s+equal\s+to|is\s+not|true|false|missing|null)\b/i.test(fullReadable)
   ) {
     return { fact: "counterparty.confirmed_fraud", op: "eq", value: true };
   }
 
   if (/\b(?:not\s+(?:at|from|in)\s+their\s+home|outside\s+their\s+home)\b/i.test(fullReadable)) {
     return { fact: "txn.geo_is_home", op: "eq", value: false };
+  }
+  if (/\b(?:made|happened)\s+in\s+the\s+customer['’]?s\s+usual\s+city(?:\s+or\s+district)?\b/i.test(fullReadable)) {
+    return { fact: "txn.geo_is_home", op: "eq", value: true };
   }
 
   if (/\b(?:online\s+card\s+payment|used\s+online)\b/i.test(fullReadable) && !/\bentry\s+mode\b/i.test(fullReadable)) {
@@ -319,11 +341,11 @@ function parseLeaf(maskedClause, quotes, parens, lists) {
   }
 
   // Mask inner feature filter thresholds before outer comparison operator extraction
-  // so `f.dev_big_60m` ("amount is at least 10000") and `f.small_card_10m` ("amount is at most 100")
-  // do not hijack the outer comparison operator.
+  // so `f.dev_big_60m`, `f.small_card_10m`, and `f.out_new_sum_90m` do not hijack the outer operator.
   const opSearch = mc
-    .replace(/whose\s+(?:event\.)?amount\s+is\s+at\s+least\s+10000\b/gi, "__INNER_BIG10K__")
-    .replace(/whose\s+(?:event\.)?amount\s+is\s+at\s+most\s+100\b/gi, "__INNER_SMALL100__");
+    .replace(/whose\s+(?:event\.)?amount\s+is\s+(?:at\s+least\s+10000|10000\s*(?:Taka\s*)?or\s+more)\b/gi, "__INNER_BIG10K__")
+    .replace(/whose\s+(?:event\.)?amount\s+is\s+(?:at\s+most\s+100|100\s*(?:Taka\s*)?or\s+less)\b/gi, "__INNER_SMALL100__")
+    .replace(/whose\s+first[\s_]seen\s+date\s+is\s+missing\s+or\s+null\b/gi, "__INNER_NEW_PAYEE__");
 
   const factFrom = (part) => matchFact(unmaskParens(part, parens));
 
@@ -331,7 +353,7 @@ function parseLeaf(maskedClause, quotes, parens, lists) {
   if ((m = /^(.+?)\s+is\s+missing\s+or\s+null$/i.exec(opSearch))) {
     return { fact: factFrom(m[1]), op: "is_missing", value: true };
   }
-  if ((m = /^(.+?)\s+contains\s+any\s+of\s+these,\s*ignoring\s+case:\s*(.+)$/i.exec(opSearch))) {
+  if ((m = /^(.+?)\s+contains\s+any\s+of(?:\s+these,\s*ignoring\s+case:)?\s*(.+)$/i.exec(opSearch))) {
     return { fact: factFrom(m[1]), op: "contains_any", value: parseListLiterals(m[2], quotes, lists).map(String) };
   }
   if ((m = /^(.+?)\s+is\s+one\s+of(?:\s+these)?:?\s*(.+)$/i.exec(opSearch))) {
@@ -343,17 +365,20 @@ function parseLeaf(maskedClause, quotes, parens, lists) {
   if ((m = /^(.+?)\s+(?:is\s+not\s+equal\s+to|is\s+something\s+other\s+than)\s+(.+)$/i.exec(opSearch))) {
     return { fact: factFrom(m[1]), op: "neq", value: parseLiteral(m[2], quotes) };
   }
+  if ((m = /^(-?\d+)\s+or\s+more\s+(.+)$/i.exec(opSearch))) {
+    return { fact: factFrom(m[2]), op: "gte", value: Number(m[1]) };
+  }
   if ((m = /^(.+?)\s+(?:was|is|has|made)?\s*at\s+least\s+(-?\d+)\b(.*)$/i.exec(opSearch))) {
     return { fact: factFrom(`${m[1]} ${m[3]}`), op: "gte", value: Number(m[2]) };
   }
-  if ((m = /^(.+?)\s+(-?\d+)\s+(?:Taka|minutes?|times?|days?)?\s*(?:ago\s+)?or\s+more\b(.*)$/i.exec(opSearch))) {
-    return { fact: factFrom(`${m[1]} ${m[3]}`), op: "gte", value: Number(m[2]) };
+  if ((m = /^(.+?)\s+(-?\d+)\s*((?:Taka|minutes?|times?|days?)?\s*(?:ago\s+)?)(?:or\s+more|or\s+later)\b(.*)$/i.exec(opSearch))) {
+    return { fact: factFrom(`${m[1]} ${m[3]} ${m[4]}`), op: "gte", value: Number(m[2]) };
   }
   if ((m = /^(.+?)\s+(?:was|is)?\s*no\s+more\s+than\s+(-?\d+)\b(.*)$/i.exec(opSearch))) {
     return { fact: factFrom(`${m[1]} ${m[3]}`), op: "lte", value: Number(m[2]) };
   }
-  if ((m = /^(.+?)\s+(-?\d+)\s+(?:Taka|minutes?|times?|days?)?\s*(?:ago\s+)?or\s+less\b(.*)$/i.exec(opSearch))) {
-    return { fact: factFrom(`${m[1]} ${m[3]}`), op: "lte", value: Number(m[2]) };
+  if ((m = /^(.+?)\s+(-?\d+)\s*((?:Taka|minutes?|times?|days?)?\s*(?:ago\s+)?)or\s+less\b(.*)$/i.exec(opSearch))) {
+    return { fact: factFrom(`${m[1]} ${m[3]} ${m[4]}`), op: "lte", value: Number(m[2]) };
   }
   if ((m = /^(.+?)\s+more\s+than\s+(-?\d+)\b(.*)$/i.exec(opSearch))) {
     return { fact: factFrom(`${m[1]} ${m[3]}`), op: "gt", value: Number(m[2]) };
@@ -393,8 +418,9 @@ function parseConditionMasked(text, quotes, parens, lists) {
   // "<N> things (come together)?:" or "all of these:"
   const allColon = /^(?:(?:two|three|four|five|\d+)\s+things(?:\s+come\s+together)?|all\s+of\s+these)\s*:\s*(.+)$/i.exec(s);
   if (allColon) {
-    const items = allColon[1]
-      .split(/;\s*|,\s*(?:and\s+)?/i)
+    const cleaned = allColon[1].replace(/,\s*which\s+is\s+(?:always|never)\s+true\b/gi, "");
+    const items = cleaned
+      .split(/;\s*|,(?!\s*ignoring\s+case:)\s*(?:and\s+)?/i)
       .map((x) => x.trim())
       .filter(Boolean);
     const children = items.map((i) => parseConditionMasked(i, quotes, parens, lists));
@@ -404,8 +430,9 @@ function parseConditionMasked(text, quotes, parens, lists) {
 
   const anyColon = /^any(?:\s+one)?\s+of\s+these\s*:\s*(.+)$/i.exec(s);
   if (anyColon) {
-    const items = anyColon[1]
-      .split(/;\s*|,\s*(?:or\s+)?/i)
+    const cleaned = anyColon[1].replace(/,\s*which\s+is\s+(?:always|never)\s+true\b/gi, "");
+    const items = cleaned
+      .split(/;\s*|,(?!\s*ignoring\s+case:)\s*(?:or\s+)?/i)
       .map((x) => x.trim())
       .filter(Boolean);
     const children = items.map((i) => parseConditionMasked(i, quotes, parens, lists));
@@ -466,8 +493,8 @@ function parseConditionMasked(text, quotes, parens, lists) {
     return { all: children };
   }
 
-  // Careful split on " or " (avoid "or more", "or less", "or null", "or logins", "or MFS")
-  const bareOr = splitTopLevel(s, /\s+or\s+(?!(?:more|less|null|bill\s*payments?|logins?|mfs)\b)/i);
+  // Careful split on " or " (avoid "or more", "or less", "or later", "or null", "or logins", "or transfers", "or district", "or MFS")
+  const bareOr = splitTopLevel(s, /\s+or\s+(?!(?:more|less|later|null|bill\s*payments?|logins?|transfers?|district|mfs)\b)/i);
   if (bareOr) {
     const children = bareOr.map((p) => parseConditionMasked(p, quotes, parens, lists));
     if (children.some((c) => !c)) return null;
