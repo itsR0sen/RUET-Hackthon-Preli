@@ -216,11 +216,14 @@ export function validateEventShape(body) {
   const envErr =
     validateStringField(body, "session_id") ||
     validateIntField(body, "seq", { min: 1 }) ||
-    validateStringField(body, "type") ||
+    requirePresent(body, "type") ||
     requirePresent(body, "ts") ||
     requirePresent(body, "received_at");
   if (envErr) return envErr;
 
+  if (typeof body.type !== "string") {
+    return fail("INVALID_FIELD");
+  }
   if (!ALL_EVENT_TYPES.has(body.type)) {
     return fail("UNKNOWN_TYPE");
   }
@@ -233,7 +236,7 @@ export function validateEventShape(body) {
   let typeErr = null;
   switch (body.type) {
     case "SESSION_START":
-      typeErr = validateConfigBlock(body);
+      typeErr = body.seq !== 1 ? fail("INVALID_FIELD") : validateConfigBlock(body);
       break;
     case "SESSION_END":
       break;

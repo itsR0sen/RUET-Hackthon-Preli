@@ -91,4 +91,32 @@ describe("validateEventShape", () => {
     base.counterparty.first_seen = null;
     assert.equal(validateEventShape(base).ok, true);
   });
+
+  it("treats empty string type as UNKNOWN_TYPE and rejects SESSION_START with seq !== 1", () => {
+    const emptyType = validateEventShape({
+      session_id: "S-1",
+      seq: 2,
+      type: "",
+      ts: "2026-12-10T22:30:00+06:00",
+      received_at: "2026-12-10T22:30:00+06:00",
+    });
+    assert.equal(emptyType.error, "UNKNOWN_TYPE");
+
+    const badStart = validateEventShape({
+      session_id: "S-1",
+      seq: 2,
+      type: "SESSION_START",
+      ts: "2026-12-10T22:30:00+06:00",
+      received_at: "2026-12-10T22:30:00+06:00",
+      config: {
+        night_start: "2026-12-10T22:00:00+06:00",
+        night_end: "2026-12-11T04:00:00+06:00",
+        hold_capacity_per_hour: 5,
+        gap_timeout_ms: 1500,
+        accounts: [{ account_id: "A-1", customer_id: "C-1", balance: 1000 }],
+        rules: { version: "R-1", default: { decision: "APPROVE", reason: "NONE" }, rules: [] },
+      },
+    });
+    assert.equal(badStart.error, "INVALID_FIELD");
+  });
 });

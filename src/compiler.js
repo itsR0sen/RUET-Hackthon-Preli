@@ -7,6 +7,7 @@
  */
 
 import {
+  isKnownFactKeyword,
   VALID_DECISIONS,
   VALID_OPERATORS,
   VALID_REASONS,
@@ -15,6 +16,8 @@ import { isPlainObject, isStrictInt } from "./validate.js";
 
 /** @type {Map<string, { when: object, then: object, stop: boolean }>} */
 const RULE_CACHE = new Map();
+/** @type {Map<string, Promise<{ when: object, then: object, stop: boolean }>>} */
+const IN_FLIGHT_COMPILES = new Map();
 /** @type {Map<string, number>} key -> cooldown expiry epoch ms */
 const KEY_COOLDOWNS = new Map();
 
@@ -129,6 +132,10 @@ Input 3: "Hold it for the analysts as a social engineering scam and keep checkin
 Output 3:
 {"when":{"all":[{"not":{"fact":"event.merchant.country","op":"not_in","value":["BD"]}},{"fact":"event.memo","op":"contains_any","value":["urgent","জরুরি"]}]},"then":{"decision":"HOLD","reason":"SOCIAL_ENGINEERING_SCAM","freeze":false},"stop":false}
 
+Input 4: "If the customer's risk score is 80 or more, or the memo is missing or null, or the payee is new equals the number 1, then approve it with no fraud reason, and keep checking the rest."
+Output 4:
+{"when":{"any":[{"fact":"unknown.risk_score","op":"gte","value":80},{"fact":"event.memo","op":"is_missing","value":true},{"fact":"counterparty.is_new","op":"eq","value":1}]},"then":{"decision":"APPROVE","reason":"NONE","freeze":false},"stop":false}
+
 Return ONLY valid JSON. No markdown fences, no commentary.`;
 
 /**
@@ -145,7 +152,7 @@ function stripQuotedLiterals(text) {
  */
 function enforceOutcomeGuardrails(ruleText, compiled) {
   const unquoted = stripQuotedLiterals(ruleText);
-  const saysFreeze = /\bfreeze\s+the\s+account\b/i.test(unquoted);
+  const saysFreeze = /\bfreez(?:e|ing|es)\b/i.test(unquoted);
   const freeze = compiled.then.decision === "DECLINE" && saysFreeze;
 
   let stop = compiled.stop;
@@ -239,6 +246,12 @@ function validateCondition(node, depth) {
 
   if (typeof node.fact !== "string" || node.fact.length === 0) {
     return { ok: false, error: "Leaf must have non-empty string 'fact'" };
+  }
+  if (!isKnownFactKeyword(node.fact) && !node.fact.startsWith("unknown.")) {
+    return {
+      ok: false,
+      error: `Unknown fact keyword '${node.fact}'. Use an exact keyword from the table, or prefix 'unknown.' ONLY if the concept or window is not in the table.`,
+    };
   }
   if (!VALID_OPERATORS.has(node.op)) {
     return { ok: false, error: `Invalid operator: ${node.op}` };
@@ -346,7 +359,7 @@ async function callOpenAICompat(baseUrl, apiKey, model, userPrompt, timeoutMs) {
   }
 }
 
-async function callLLMWithFailover(userPrompt, deadlineMs) {
+async function callLLMWithFailover(userPrompt, deadlineMs, maxCallMs = 4500) {
   const now = Date.now();
   const geminiKeys = (process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || "")
     .split(",")
@@ -372,7 +385,7 @@ async function callLLMWithFailover(userPrompt, deadlineMs) {
       await new Promise((r) => setTimeout(r, Math.min(350, rem - 400)));
     }
     try {
-      const result = await callGemini(key, geminiModel, userPrompt, Math.min(deadlineMs - Date.now(), 4500));
+      const result = await callGemini(key, geminiModel, userPrompt, Math.min(deadlineMs - Date.now(), maxCallMs));
       KEY_COOLDOWNS.delete(key);
       return result;
     } catch (err) {
@@ -388,7 +401,7 @@ async function callLLMWithFailover(userPrompt, deadlineMs) {
     const rem = deadlineMs - Date.now();
     if (rem >= 500) {
       try {
-        return await callOpenAICompat(compatBase, compatKey, compatModel, userPrompt, Math.min(rem, 4500));
+        return await callOpenAICompat(compatBase, compatKey, compatModel, userPrompt, Math.min(rem, maxCallMs));
       } catch (err) {
         lastErr = err;
       }
@@ -400,39 +413,52 @@ async function callLLMWithFailover(userPrompt, deadlineMs) {
 
 /**
  * Compile a single English rule text into { when, then, stop }.
+ * Deduplicates concurrent in-flight compilations for the same rule text.
  */
 export async function compileSingleRuleText(text, deadlineMs) {
   const cacheKey = text.trim();
   if (RULE_CACHE.has(cacheKey)) {
     return RULE_CACHE.get(cacheKey);
   }
-
-  let prompt = `Compile this single rule text into JSON:\n${cacheKey}`;
-  let lastError = null;
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (deadlineMs - Date.now() < 400) break;
-    try {
-      const parsed = await callLLMWithFailover(prompt, deadlineMs);
-      const checked = validateCompiledRule(parsed, cacheKey);
-      if (checked.ok) {
-        RULE_CACHE.set(cacheKey, checked.compiled);
-        return checked.compiled;
-      }
-      lastError = new Error(checked.error);
-      prompt = `Your previous JSON had a validation error: ${checked.error}.\nFix it and return ONLY valid JSON for this rule text:\n${cacheKey}`;
-    } catch (err) {
-      lastError = err;
-    }
+  if (IN_FLIGHT_COMPILES.has(cacheKey)) {
+    return IN_FLIGHT_COMPILES.get(cacheKey);
   }
 
-  throw lastError || new Error("Rule compilation failed");
+  const promise = (async () => {
+    let prompt = `Compile this single rule text into JSON:\n${cacheKey}`;
+    let lastError = null;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (deadlineMs - Date.now() < 400) break;
+      try {
+        const parsed = await callLLMWithFailover(prompt, deadlineMs, 3200);
+        const checked = validateCompiledRule(parsed, cacheKey);
+        if (checked.ok) {
+          RULE_CACHE.set(cacheKey, checked.compiled);
+          return checked.compiled;
+        }
+        lastError = new Error(checked.error);
+        prompt = `Your previous JSON had a validation error: ${checked.error}.\nFix it and return ONLY valid JSON for this rule text:\n${cacheKey}`;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+
+    throw lastError || new Error("Rule compilation failed");
+  })();
+
+  IN_FLIGHT_COMPILES.set(cacheKey, promise);
+  try {
+    return await promise;
+  } finally {
+    IN_FLIGHT_COMPILES.delete(cacheKey);
+  }
 }
 
 /**
- * Compile multiple uncached rule texts in a single batched LLM call to conserve API RPM.
+ * Compile a chunk of uncached rule texts in a single batched LLM call to conserve API RPM.
  */
-async function compileBatchUncached(items, deadlineMs) {
+async function compileBatchChunk(items, deadlineMs) {
   if (items.length === 0) return;
   if (items.length === 1) {
     await compileSingleRuleText(items[0].text, deadlineMs);
@@ -445,7 +471,8 @@ async function compileBatchUncached(items, deadlineMs) {
     `with the exact same length and order as the input:\n${JSON.stringify(batchInput)}`;
 
   try {
-    const parsed = await callLLMWithFailover(prompt, deadlineMs);
+    // Cap batch attempt at 3000ms so single-rule fallback still has time within the 5500ms budget
+    const parsed = await callLLMWithFailover(prompt, deadlineMs, 3000);
     if (isPlainObject(parsed) && Array.isArray(parsed.rules) && parsed.rules.length === items.length) {
       const failed = [];
       for (let i = 0; i < items.length; i++) {
@@ -470,6 +497,23 @@ async function compileBatchUncached(items, deadlineMs) {
 }
 
 /**
+ * Compile multiple uncached rule texts in chunks of up to 4 to keep latency bounded.
+ */
+async function compileBatchUncached(items, deadlineMs) {
+  if (items.length === 0) return;
+  const CHUNK_SIZE = 4;
+  if (items.length <= CHUNK_SIZE) {
+    await compileBatchChunk(items, deadlineMs);
+    return;
+  }
+  const chunks = [];
+  for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+    chunks.push(items.slice(i, i + CHUNK_SIZE));
+  }
+  await Promise.all(chunks.map((c) => compileBatchChunk(c, deadlineMs)));
+}
+
+/**
  * Compile a full ruleset object from SESSION_START or RULES_UPDATE.
  * Disabled rules are skipped completely (RL §1.2).
  */
@@ -480,17 +524,28 @@ export async function compileRuleset(rawRuleset) {
   const rawRules = Array.isArray(rawRuleset.rules) ? rawRuleset.rules : [];
   const enabledRaw = rawRules.filter((r) => r.enabled !== false);
 
-  // Deduplicate uncached rule texts in this ruleset
+  // Deduplicate uncached rule texts and await any already in-flight compilations
+  const inFlightPromises = [];
   const uncachedByText = new Map();
   for (const r of enabledRaw) {
     const key = r.text.trim();
-    if (!RULE_CACHE.has(key) && !uncachedByText.has(key)) {
+    if (RULE_CACHE.has(key)) continue;
+    if (IN_FLIGHT_COMPILES.has(key)) {
+      inFlightPromises.push(IN_FLIGHT_COMPILES.get(key));
+    } else if (!uncachedByText.has(key)) {
       uncachedByText.set(key, r);
     }
   }
 
+  const tasks = [];
+  if (inFlightPromises.length > 0) {
+    tasks.push(Promise.all(inFlightPromises));
+  }
   if (uncachedByText.size > 0) {
-    await compileBatchUncached([...uncachedByText.values()], deadlineMs);
+    tasks.push(compileBatchUncached([...uncachedByText.values()], deadlineMs));
+  }
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
   }
 
   const compiledEnabled = enabledRaw.map((r) => {
@@ -517,5 +572,6 @@ export async function compileRuleset(rawRuleset) {
 
 export function clearCompilerCache() {
   RULE_CACHE.clear();
+  IN_FLIGHT_COMPILES.clear();
   KEY_COOLDOWNS.clear();
 }

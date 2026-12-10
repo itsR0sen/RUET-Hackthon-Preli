@@ -48,6 +48,8 @@ export class SessionState {
     this.history = [];
     /** @type {Map<number, object>} */
     this.eventsBySeq = new Map();
+    this.ended = false;
+    this.lastActivityAt = Date.now();
   }
 
   clearGapTimer() {
@@ -93,6 +95,7 @@ export class SessionState {
   }
 
   enqueue(event, payloadHash) {
+    this.lastActivityAt = Date.now();
     const seq = event.seq;
 
     // 1. Already completed?
@@ -143,7 +146,15 @@ export class SessionState {
         const entry = this.parked.get(this.nextSeq);
         this.parked.delete(this.nextSeq);
 
-        const reply = await this._processSingleEvent(entry.event);
+        let reply;
+        try {
+          reply = await this._processSingleEvent(entry.event);
+        } catch (err) {
+          console.error(`[session ${this.sessionId}] unexpected error on seq ${entry.seq}:`, err?.message || err);
+          this.inFlight.delete(entry.seq);
+          entry.resolve({ status: 500, body: { error: "INTERNAL_ERROR" } });
+          continue;
+        }
         this.replies.set(entry.seq, {
           status: reply.status,
           body: reply.body,
@@ -151,6 +162,10 @@ export class SessionState {
         });
         this.inFlight.delete(entry.seq);
         this.nextSeq = entry.seq + 1;
+        this.lastActivityAt = Date.now();
+        if (entry.event.type === "SESSION_END") {
+          this.ended = true;
+        }
         entry.resolve(reply);
       }
     } finally {
@@ -215,6 +230,17 @@ export class SessionManager {
     this.sessions = new Map();
   }
 
+  evictStaleSessions() {
+    if (this.sessions.size <= 100) return;
+    const cutoff = Date.now() - 30 * 60 * 1000;
+    for (const [id, sess] of this.sessions.entries()) {
+      if (sess.ended && !sess.processing && sess.parked.size === 0 && sess.lastActivityAt < cutoff) {
+        sess.clearGapTimer();
+        this.sessions.delete(id);
+      }
+    }
+  }
+
   async handleEvent(event, tsSec) {
     const payloadHash = hashPayload(event);
     event._tsSec = tsSec;
@@ -223,10 +249,11 @@ export class SessionManager {
     let session = this.sessions.get(sessionId);
 
     if (event.type === "SESSION_START") {
+      if (event.seq !== 1) {
+        return { status: 400, body: { error: "INVALID_FIELD" } };
+      }
       if (!session) {
-        if (event.seq !== 1) {
-          return { status: 400, body: { error: "INVALID_FIELD" } };
-        }
+        this.evictStaleSessions();
         session = new SessionState(sessionId, event.config, this.compileRuleset);
         this.sessions.set(sessionId, session);
       }

@@ -77,7 +77,7 @@ export function computeBuiltinFact(name, event, history, ledger) {
       return dhakaDateParts(event._tsSec).hour;
 
     case "txn.geo_is_home":
-      if (!isMoneyOut) return null;
+      if (event.type !== "TRANSFER" && event.type !== "MFS_CASHOUT") return null;
       if (event.geo === undefined || event.geo === null) return null;
       return event.geo === event.customer.home_geo;
 

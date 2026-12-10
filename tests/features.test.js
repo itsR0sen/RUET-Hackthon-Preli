@@ -59,4 +59,18 @@ describe("Facts & Features Engine (RL §1.5–1.6, §2)", () => {
     // Current MFS_CASHOUT lacks card_id -> f.card_30m MUST be null (missing), NOT 0!
     assert.equal(computeFeature("f.card_30m", cur, history), null);
   });
+
+  it("ignores unknown extra geo field on CARD_TXN for txn.geo_is_home", () => {
+    const ledger = new Ledger({
+      hold_capacity_per_hour: 5,
+      accounts: [{ account_id: "A-1", customer_id: "C-1", balance: 40000 }],
+    });
+    const cardWithExtraGeo = ev("CARD_TXN", "2026-12-10T22:30:00+06:00", {
+      account_id: "A-1",
+      amount: 500,
+      customer: { id: "C-1", avg_monthly_out: 10000, home_geo: "Dhaka" },
+      geo: "Dhaka", // Extra non-schema field on CARD_TXN must be ignored
+    });
+    assert.equal(computeBuiltinFact("txn.geo_is_home", cardWithExtraGeo, [], ledger), null);
+  });
 });

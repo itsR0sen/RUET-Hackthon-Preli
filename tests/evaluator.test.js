@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { evalCondition, evaluateRuleset } from "../src/evaluator.js";
+import { validateCompiledRule } from "../src/compiler.js";
 import { Ledger } from "../src/ledger.js";
 import { parseDhakaTimestamp } from "../src/validate.js";
 
@@ -110,5 +111,41 @@ describe("Rule Evaluator (RL §1.3–1.5)", () => {
     assert.deepEqual(res.reason_codes, ["ACCOUNT_TAKEOVER", "MULE_ACTIVITY"]);
     assert.equal(res.freeze, true);
     assert.deepEqual(res.facts, { "counterparty.is_new": true }); // No event.amount, no txn.hour!
+  });
+
+  it("rejects hallucinated non-unknown fact keywords and accepts flexible freeze phrasing in validateCompiledRule", () => {
+    const typoRule = {
+      when: { fact: "f.out_count_60m", op: "gte", value: 1 },
+      then: { decision: "DECLINE", reason: "ACCOUNT_TAKEOVER", freeze: true },
+      stop: true,
+    };
+    const resTypo = validateCompiledRule(typoRule, "decline it as an account takeover, freezing the account, and don't check any further rules.");
+    assert.equal(resTypo.ok, false);
+    assert.match(resTypo.error, /Unknown fact keyword/);
+
+    const validRule = {
+      when: {
+        all: [
+          { fact: "f.out_cnt_60m", op: "gte", value: 1 },
+          { fact: "unknown.risk_score", op: "gte", value: 80 },
+        ],
+      },
+      then: { decision: "DECLINE", reason: "ACCOUNT_TAKEOVER", freeze: true },
+      stop: true,
+    };
+    const resValid = validateCompiledRule(
+      validRule,
+      "decline it as an account takeover, freezing the account, and don't check any further rules."
+    );
+    assert.equal(resValid.ok, true);
+    assert.equal(resValid.compiled.then.freeze, true);
+    assert.equal(resValid.compiled.stop, true);
+
+    const resNoFreeze = validateCompiledRule(
+      validRule,
+      "decline it as an account takeover, and don't check any further rules."
+    );
+    assert.equal(resNoFreeze.ok, true);
+    assert.equal(resNoFreeze.compiled.then.freeze, false);
   });
 });
