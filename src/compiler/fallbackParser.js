@@ -61,6 +61,11 @@ function parseLiteral(raw, quotes) {
 
   const railShort = /^sent\s+(?:by|via|over)\s+(NPSB|BEFTN|RTGS|INTERNAL)$/i.exec(s);
   if (railShort) return railShort[1].toUpperCase();
+  if (/^internal\s+transfer$/i.test(s)) return "INTERNAL";
+  if (/^transfer$/i.test(s)) return "TRANSFER";
+  if (/^mfs\s+cash-?out$/i.test(s)) return "MFS_CASHOUT";
+  if (/^card\s+payment$/i.test(s)) return "CARD_TXN";
+  if (/^bill\s+payment$/i.test(s)) return "BILL_PAY";
   if (/^point\s+of\s+sale$/i.test(s)) return "POS";
 
   if (/^true$/i.test(s)) return true;
@@ -230,13 +235,24 @@ function matchFact(subjectText) {
   if (/whether\s*the\s*payee\s*is\s*new|never\s*paid\s*before/.test(t)) return "counterparty.is_new";
 
   // --- Event fields ---
+  if (/\bevent\s*type\b/.test(t)) return "event.type";
+  if (/average\s*monthly\s*outgoing/.test(t)) return "event.customer.avg_monthly_out";
   if (/\bamount\b/.test(t)) return "event.amount";
   if (/\bsegment\b/.test(t)) return "event.customer.segment";
   if (/\bage\s*band\b/.test(t)) return "event.customer.age_band";
   if (/account\s*age/.test(t)) return "event.customer.account_age_days";
-  if (/last\s*active|inactive\s*days/.test(t)) return "event.customer.last_active_days";
-  if (/average\s*monthly\s*outgoing/.test(t)) return "event.customer.avg_monthly_out";
-  if (/home\s*(?:city|district|geo)/.test(t)) return "event.customer.home_geo";
+  if (/last\s*active|last\s*activity|inactive\s*days/.test(t)) return "event.customer.last_active_days";
+  if (/home\s*(?:city|district|geo|location)/.test(t)) return "event.customer.home_geo";
+  if (/\bcustomer\s*id\b/.test(t)) return "event.customer.id";
+  if (/payee['’]?s?\s*account/.test(t)) return "event.counterparty.account_id";
+  if (/payee['’]?s?\s*bank/.test(t)) return "event.counterparty.bank";
+  if (/payee['’]?s?\s*name/.test(t)) return "event.counterparty.name";
+  if (/date.*first\s*paid/.test(t)) return "event.counterparty.first_seen";
+  if (/\baccount\s*id\b/.test(t)) return "event.account_id";
+  if (/\bcard\s*id\b/.test(t)) return "event.card_id";
+  if (/\bdevice\s*id\b/.test(t)) return "event.device_id";
+  if (/\bmfs\s*agent\s*id\b|\bagent\s*id\b/.test(t)) return "event.agent_id";
+  if (/\bmerchant\s*id\b/.test(t)) return "event.merchant.id";
   if (/\brail\b/.test(t)) return "event.rail";
   if (/\bmemo\b/.test(t)) return "event.memo";
   if (/merchant.*category|category.*merchant/.test(t)) return "event.merchant.category";
@@ -244,11 +260,8 @@ function matchFact(subjectText) {
   if (/entry\s*mode/.test(t)) return "event.entry_mode";
   if (/biller\s*category/.test(t)) return "event.biller_category";
   if (/source\s*country/.test(t)) return "event.source_country";
-  if (/payee['’]?s?\s*bank/.test(t)) return "event.counterparty.bank";
-  if (/payee['’]?s?\s*name/.test(t)) return "event.counterparty.name";
-  if (/payee['’]?s?\s*account/.test(t)) return "event.counterparty.account_id";
   if (/reset\s*method/.test(t)) return "event.method";
-  if (/city\s*or\s*district|\bgeo\b/.test(t)) return "event.geo";
+  if (/city\s*or\s*district|event\s*location|\bgeo\b/.test(t)) return "event.geo";
 
   return "unknown.unmapped";
 }

@@ -8,7 +8,7 @@ import {
   SEGMENTS,
   VERDICTS,
 } from "./constants.js";
-import { isValidDateString, isValidDhakaTimestamp } from "./utils/time.js";
+import { isValidDateString, isValidDhakaTimestamp, parseTsToSec } from "./utils/time.js";
 
 function isPlainObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -126,11 +126,22 @@ export function validateRequest(body, store) {
   if (!EVENT_TYPES.has(body.type)) return err("UNKNOWN_TYPE");
   if (!isValidDhakaTimestamp(body.ts)) return err("INVALID_FIELD");
   if (!isValidDhakaTimestamp(body.received_at)) return err("INVALID_FIELD");
+  if (parseTsToSec(body.received_at) < parseTsToSec(body.ts)) return err("INVALID_FIELD");
 
   const { type, session_id: sessionId } = body;
 
   if (type !== "SESSION_START" && !store.hasSession(sessionId)) {
     return err("UNKNOWN_SESSION");
+  }
+
+  if (type !== "SESSION_START") {
+    const existingSession = store.getSession(sessionId);
+    if (existingSession && existingSession.history.length > 0) {
+      const lastEvent = existingSession.history[existingSession.history.length - 1];
+      if (body.seq > lastEvent.seq && parseTsToSec(body.ts) <= parseTsToSec(lastEvent.ts)) {
+        return err("INVALID_FIELD");
+      }
+    }
   }
 
   // Customer block check
