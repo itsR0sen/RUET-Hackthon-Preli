@@ -99,8 +99,10 @@ async function callGroq({ model, apiKey, baseUrl }, systemPrompt, ruleText, sign
 
 /**
  * Wraps a provider with a lightweight circuit breaker:
- * - HTTP 401/403/404: disables permanently (bad key or bad model ID)
- * - HTTP 429: cools down for 15s to avoid hammering a rate-limited quota
+ * - HTTP 401/403/404: disables permanently (bad key or deprecated/invalid model ID)
+ * - HTTP 429 with `limit: 0`: disables permanently (model has zero quota on current tier)
+ * - HTTP 429 (transient rate limit): cools down for 15s
+ * - HTTP 503 (temporary high demand): cools down for 5s so sibling providers handle the burst
  */
 function wrapWithCircuitBreaker(name, rawCall) {
   let disabledUntil = 0;
@@ -110,7 +112,7 @@ function wrapWithCircuitBreaker(name, rawCall) {
     async call(sys, text, signal) {
       const now = Date.now();
       if (now < disabledUntil) {
-        const reason = disabledUntil === Infinity ? "permanently disabled (auth/model error)" : "rate-limit cooldown";
+        const reason = disabledUntil === Infinity ? "permanently disabled (auth/model/zero-quota error)" : "temporary cooldown";
         throw new Error(`Skipped (${reason})`);
       }
 
@@ -122,8 +124,16 @@ function wrapWithCircuitBreaker(name, rawCall) {
             disabledUntil = Infinity;
             console.error(`[providers] Disabling ${name} permanently after HTTP ${err.status}: ${err.message}`);
           } else if (err.status === 429) {
-            disabledUntil = Date.now() + 15_000;
-            console.warn(`[providers] Cooling down ${name} for 15s after HTTP 429`);
+            if (/limit:\s*0\b/i.test(err.message)) {
+              disabledUntil = Infinity;
+              console.error(`[providers] Disabling ${name} permanently (zero quota / limit: 0): ${err.message}`);
+            } else {
+              disabledUntil = Date.now() + 15_000;
+              console.warn(`[providers] Cooling down ${name} for 15s after HTTP 429`);
+            }
+          } else if (err.status === 503) {
+            disabledUntil = Date.now() + 5_000;
+            console.warn(`[providers] Cooling down ${name} for 5s after HTTP 503 (high demand)`);
           }
         }
         throw err;
@@ -132,49 +142,111 @@ function wrapWithCircuitBreaker(name, rawCall) {
   };
 }
 
+function isDisabledModel(val) {
+  return !isConfigured(val, "") || /^(none|off|disabled)$/i.test(val.trim());
+}
+
+function buildGeminiSlot({ env, modelVar, legacyModelVar, defaultModel, thinkingVar, legacyThinkingVar, defaultThinking, baseUrl }) {
+  const rawModel = env[modelVar] !== undefined
+    ? env[modelVar]
+    : env[legacyModelVar] !== undefined
+      ? env[legacyModelVar]
+      : defaultModel;
+  if (isDisabledModel(rawModel)) {
+    return null;
+  }
+
+  const apiKey = isConfigured(env.GEMINI_API_KEY, "your_gemini_key")
+    ? env.GEMINI_API_KEY.trim()
+    : null;
+  if (!apiKey) {
+    return null;
+  }
+
+  const rawThinking = env[thinkingVar] !== undefined
+    ? env[thinkingVar]
+    : env[legacyThinkingVar] !== undefined
+      ? env[legacyThinkingVar]
+      : defaultThinking;
+  const model = rawModel.trim();
+  const thinkingLevel = parseThinkingLevel(rawThinking);
+  const label = thinkingLevel ? `gemini:${model}(${thinkingLevel})` : `gemini:${model}`;
+
+  return wrapWithCircuitBreaker(label, (sys, text, sig) =>
+    callGemini({ model, apiKey, baseUrl, thinkingLevel }, sys, text, sig)
+  );
+}
+
+function buildGroqSlot({ env, modelVar, legacyModelVar, defaultModel, keyVar, fallbackKey, baseUrl }) {
+  const rawModel = env[modelVar] !== undefined
+    ? env[modelVar]
+    : legacyModelVar && env[legacyModelVar] !== undefined
+      ? env[legacyModelVar]
+      : defaultModel;
+  if (isDisabledModel(rawModel)) {
+    return null;
+  }
+
+  const apiKey = isConfigured(env[keyVar], "your_groq_key")
+    ? env[keyVar].trim()
+    : isConfigured(fallbackKey, "your_groq_key")
+      ? fallbackKey.trim()
+      : null;
+  if (!apiKey) {
+    return null;
+  }
+
+  const model = rawModel.trim();
+  return wrapWithCircuitBreaker(`groq:${model}`, (sys, text, sig) =>
+    callGroq({ model, apiKey, baseUrl }, sys, text, sig)
+  );
+}
+
 /**
  * Builds the configured LLM provider race list from environment variables.
+ * Default 3-model race:
+ *   1. Gemini: gemini-4-hydrogen (MEDIUM thinking)
+ *   2. Groq A: llama-3.3-70b-versatile
+ *   3. Groq B: openai/gpt-oss-120b
  */
 export function buildProviders(env = process.env) {
   const providers = [];
   const geminiBaseUrl = env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com";
   const groqBaseUrl = env.GROQ_BASE_URL || "https://api.groq.com";
+  const groqKey = env.GROQ_API_KEY;
 
-  const geminiKey = env.GEMINI_API_KEY;
-  if (isConfigured(geminiKey, "your_gemini_key")) {
-    if (isConfigured(env.GEMINI_MODEL_A, "")) {
-      const model = env.GEMINI_MODEL_A.trim();
-      const thinkingLevel = parseThinkingLevel(env.GEMINI_THINKING_A);
-      const apiKey = isConfigured(env.GEMINI_API_KEY_A, "") ? env.GEMINI_API_KEY_A.trim() : geminiKey.trim();
-      const label = thinkingLevel ? `gemini:${model}(${thinkingLevel})` : `gemini:${model}`;
-      providers.push(
-        wrapWithCircuitBreaker(label, (sys, text, sig) =>
-          callGemini({ model, apiKey, baseUrl: geminiBaseUrl, thinkingLevel }, sys, text, sig)
-        )
-      );
-    }
-    if (isConfigured(env.GEMINI_MODEL_B, "")) {
-      const model = env.GEMINI_MODEL_B.trim();
-      const thinkingLevel = parseThinkingLevel(env.GEMINI_THINKING_B);
-      const apiKey = isConfigured(env.GEMINI_API_KEY_B, "") ? env.GEMINI_API_KEY_B.trim() : geminiKey.trim();
-      const label = thinkingLevel ? `gemini:${model}(${thinkingLevel})` : `gemini:${model}`;
-      providers.push(
-        wrapWithCircuitBreaker(label, (sys, text, sig) =>
-          callGemini({ model, apiKey, baseUrl: geminiBaseUrl, thinkingLevel }, sys, text, sig)
-        )
-      );
-    }
-  }
+  const gemini = buildGeminiSlot({
+    env,
+    modelVar: "GEMINI_MODEL",
+    legacyModelVar: "GEMINI_MODEL_A",
+    defaultModel: "gemini-4-hydrogen",
+    thinkingVar: "GEMINI_THINKING",
+    legacyThinkingVar: "GEMINI_THINKING_A",
+    defaultThinking: "MEDIUM",
+    baseUrl: geminiBaseUrl,
+  });
+  if (gemini) providers.push(gemini);
 
-  if (isConfigured(env.GROQ_API_KEY, "your_groq_key") && isConfigured(env.GROQ_MODEL, "")) {
-    const model = env.GROQ_MODEL.trim();
-    const apiKey = env.GROQ_API_KEY.trim();
-    providers.push(
-      wrapWithCircuitBreaker(`groq:${model}`, (sys, text, sig) =>
-        callGroq({ model, apiKey, baseUrl: groqBaseUrl }, sys, text, sig)
-      )
-    );
-  }
+  const groqA = buildGroqSlot({
+    env,
+    modelVar: "GROQ_MODEL_A",
+    legacyModelVar: "GROQ_MODEL",
+    defaultModel: "llama-3.3-70b-versatile",
+    keyVar: "GROQ_API_KEY_A",
+    fallbackKey: groqKey,
+    baseUrl: groqBaseUrl,
+  });
+  if (groqA) providers.push(groqA);
+
+  const groqB = buildGroqSlot({
+    env,
+    modelVar: "GROQ_MODEL_B",
+    defaultModel: "openai/gpt-oss-120b",
+    keyVar: "GROQ_API_KEY_B",
+    fallbackKey: groqKey,
+    baseUrl: groqBaseUrl,
+  });
+  if (groqB) providers.push(groqB);
 
   return providers;
 }
