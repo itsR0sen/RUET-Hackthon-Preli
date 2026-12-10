@@ -205,8 +205,8 @@ function buildGroqSlot({ env, modelVar, legacyModelVar, defaultModel, keyVar, fa
 /**
  * Builds the configured LLM provider race list from environment variables.
  * Default 3-model race:
- *   1. Gemini: gemini-4-hydrogen (MEDIUM thinking)
- *   2. Groq A: llama-3.3-70b-versatile
+ *   1. Gemini: gemini-3.6-flash (MINIMAL thinking)
+ *   2. Groq A: qwen/qwen3.8-27b
  *   3. Groq B: openai/gpt-oss-120b
  */
 export function buildProviders(env = process.env) {
@@ -219,10 +219,10 @@ export function buildProviders(env = process.env) {
     env,
     modelVar: "GEMINI_MODEL",
     legacyModelVar: "GEMINI_MODEL_A",
-    defaultModel: "gemini-4-hydrogen",
+    defaultModel: "gemini-3.6-flash",
     thinkingVar: "GEMINI_THINKING",
     legacyThinkingVar: "GEMINI_THINKING_A",
-    defaultThinking: "MEDIUM",
+    defaultThinking: "MINIMAL",
     baseUrl: geminiBaseUrl,
   });
   if (gemini) providers.push(gemini);
@@ -231,7 +231,7 @@ export function buildProviders(env = process.env) {
     env,
     modelVar: "GROQ_MODEL_A",
     legacyModelVar: "GROQ_MODEL",
-    defaultModel: "llama-3.3-70b-versatile",
+    defaultModel: "qwen/qwen3.8-27b",
     keyVar: "GROQ_API_KEY_A",
     fallbackKey: groqKey,
     baseUrl: groqBaseUrl,

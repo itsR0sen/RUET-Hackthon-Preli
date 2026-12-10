@@ -133,3 +133,23 @@ Example 2 output:
 {"when":{"all":[{"fact":"f.failed_logins_45m","op":"gte","value":2},{"fact":"f.mins_since_sim_swap","op":"lte","value":60}]},"then":{"decision":"HOLD","reason":"ACCOUNT_TAKEOVER","freeze":false},"stop":false}
 
 Return ONLY valid JSON matching the schema. No markdown, no commentary.`;
+
+export const BATCH_COMPILER_SYSTEM_PROMPT = COMPILER_SYSTEM_PROMPT.replace(
+  `Convert ONE English fraud rule into ONE JSON object with this exact schema:
+{
+  "when": <Condition>,
+  "then": { "decision": "APPROVE" | "HOLD" | "DECLINE", "reason": <Reason>, "freeze": boolean },
+  "stop": boolean
+}`,
+  `Convert a JSON array of English fraud rules [{"index": number, "text": string}, ...] into ONE JSON object with this exact schema:
+{
+  "rules": [
+    {
+      "when": <Condition>,
+      "then": { "decision": "APPROVE" | "HOLD" | "DECLINE", "reason": <Reason>, "freeze": boolean },
+      "stop": boolean
+    }
+  ]
+}
+The "rules" array MUST have the exact same length and order as the input array (one compiled rule per input item).`
+);

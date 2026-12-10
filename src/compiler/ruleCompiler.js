@@ -1,6 +1,6 @@
 import { validateAst } from "./astValidator.js";
 import { parseRuleFallback } from "./fallbackParser.js";
-import { COMPILER_SYSTEM_PROMPT } from "./keywordCatalog.js";
+import { BATCH_COMPILER_SYSTEM_PROMPT, COMPILER_SYSTEM_PROMPT } from "./keywordCatalog.js";
 import { buildProviders } from "./providers.js";
 
 // Custom error thrown when both LLMs and the deterministic fallback fail -> triggers HTTP 422
@@ -27,6 +27,126 @@ function stripCodeFences(raw) {
 }
 
 /**
+ * Compiles one uncached English rule string via LLM race + deterministic fallback.
+ */
+async function compileSingleUncached(text, providers, budgetMs) {
+  const startMs = Date.now();
+
+  // Race all configured LLM providers in parallel; first valid AST wins
+  if (providers.length > 0 && budgetMs > 0) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), budgetMs); // Hard timeout cap for 8s SLA
+    const errors = [];
+
+    try {
+      // Promise.any resolves on the FIRST provider that returns valid JSON + passes validateAst
+      const winner = await Promise.any(
+        providers.map(async (p) => {
+          const pStart = Date.now();
+          try {
+            const raw = await p.call(COMPILER_SYSTEM_PROMPT, text, ctrl.signal);
+            const parsed = JSON.parse(stripCodeFences(raw));
+            const v = validateAst(parsed);
+            if (!v.ok) {
+              throw new Error(`AST validation failed: ${v.errors.join("; ")}`);
+            }
+            console.log(`[compiler] Won by ${p.name} in ${Date.now() - pStart}ms`);
+            return v.rule;
+          } catch (err) {
+            // Record why this provider lost so we can log if all providers fail
+            const msg = `${p.name}: ${err.message}`;
+            errors.push(msg);
+            throw new Error(msg);
+          }
+        })
+      );
+      ruleTextCache.set(text, winner);
+      return winner;
+    } catch (_aggErr) {
+      // Only reached when EVERY provider fails, times out, or produces invalid ASTs
+      console.warn(
+        `[compiler] All ${providers.length} LLM providers failed in ${Date.now() - startMs}ms: ${errors.join(" | ")}`
+      );
+    } finally {
+      // Always clear timer and abort slower in-flight LLM requests to save quota
+      clearTimeout(timer);
+      ctrl.abort();
+    }
+  }
+
+  // Deterministic rule-based fallback if all LLMs fail (or none are configured)
+  const fb = parseRuleFallback(text);
+  if (fb.ok) {
+    console.log(`[compiler] Compiled via fallback-parser in ${Date.now() - startMs}ms`);
+    ruleTextCache.set(text, fb.rule);
+    return fb.rule;
+  }
+
+  // Everything failed -> pipeline catches this and returns 422 COMPILATION_FAILED
+  throw new CompilationError("All LLM providers and deterministic fallback failed to compile rule");
+}
+
+/**
+ * Compiles multiple uncached rule texts in one batched LLM race to minimize TPM & latency.
+ * Returns Map<text, validatedRule>, or throws if every provider fails.
+ */
+async function compileRuleBatch(texts, providers, budgetMs) {
+  const startMs = Date.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), budgetMs);
+  const errors = [];
+  const userPayload = JSON.stringify(texts.map((text, index) => ({ index, text })));
+
+  try {
+    const winnerMap = await Promise.any(
+      providers.map(async (p) => {
+        const pStart = Date.now();
+        try {
+          const raw = await p.call(BATCH_COMPILER_SYSTEM_PROMPT, userPayload, ctrl.signal);
+          const parsed = JSON.parse(stripCodeFences(raw));
+          if (!parsed || !Array.isArray(parsed.rules) || parsed.rules.length !== texts.length) {
+            throw new Error(
+              `Batch size mismatch: expected ${texts.length}, got ${parsed?.rules?.length ?? "none"}`
+            );
+          }
+
+          const compiledMap = new Map();
+          for (let i = 0; i < texts.length; i++) {
+            const v = validateAst(parsed.rules[i]);
+            if (!v.ok) {
+              throw new Error(`Rule[${i}] AST validation failed: ${v.errors.join("; ")}`);
+            }
+            compiledMap.set(texts[i], v.rule);
+          }
+
+          console.log(
+            `[compiler] Batch(${texts.length}) won by ${p.name} in ${Date.now() - pStart}ms`
+          );
+          return compiledMap;
+        } catch (err) {
+          const msg = `${p.name}: ${err.message}`;
+          errors.push(msg);
+          throw new Error(msg);
+        }
+      })
+    );
+
+    for (const [text, rule] of winnerMap) {
+      ruleTextCache.set(text, rule);
+    }
+    return winnerMap;
+  } catch (err) {
+    console.warn(
+      `[compiler] Batch(${texts.length}) failed across ${providers.length} providers in ${Date.now() - startMs}ms: ${errors.join(" | ")}`
+    );
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    ctrl.abort();
+  }
+}
+
+/**
  * Compiles one English rule string into a validated AST ({ when, then, stop }).
  */
 async function compileRuleText(text, providers, budgetMs) {
@@ -38,65 +158,8 @@ async function compileRuleText(text, providers, budgetMs) {
     return inFlightCompiles.get(text);
   }
 
-  // Wrap work in an async IIFE so concurrent callers can await the exact same Promise
-  const promise = (async () => {
-    const startMs = Date.now();
-
-    // 2. Race all configured LLM providers in parallel; first valid AST wins
-    if (providers.length > 0) {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), budgetMs); // Hard timeout cap for 8s SLA
-      const errors = [];
-
-      try {
-        // Promise.any resolves on the FIRST provider that returns valid JSON + passes validateAst
-        const winner = await Promise.any(
-          providers.map(async (p) => {
-            const pStart = Date.now();
-            try {
-              const raw = await p.call(COMPILER_SYSTEM_PROMPT, text, ctrl.signal);
-              const parsed = JSON.parse(stripCodeFences(raw));
-              const v = validateAst(parsed);
-              if (!v.ok) {
-                throw new Error(`AST validation failed: ${v.errors.join("; ")}`);
-              }
-              console.log(`[compiler] Won by ${p.name} in ${Date.now() - pStart}ms`);
-              return v.rule;
-            } catch (err) {
-              // Record why this provider lost so we can log if all providers fail
-              const msg = `${p.name}: ${err.message}`;
-              errors.push(msg);
-              throw new Error(msg);
-            }
-          })
-        );
-        ruleTextCache.set(text, winner);
-        return winner;
-      } catch (_aggErr) {
-        // Only reached when EVERY provider fails, times out, or produces invalid ASTs
-        console.warn(
-          `[compiler] All ${providers.length} LLM providers failed in ${Date.now() - startMs}ms: ${errors.join(" | ")}`
-        );
-      } finally {
-        // Always clear timer and abort slower in-flight LLM requests to save quota
-        clearTimeout(timer);
-        ctrl.abort();
-      }
-    }
-
-    // 3. Deterministic rule-based fallback if all LLMs fail (or none are configured)
-    const fb = parseRuleFallback(text);
-    if (fb.ok) {
-      console.log(`[compiler] Compiled via fallback-parser in ${Date.now() - startMs}ms`);
-      ruleTextCache.set(text, fb.rule);
-      return fb.rule;
-    }
-
-    // 4. Everything failed -> pipeline catches this and returns 422 COMPILATION_FAILED
-    throw new CompilationError("All LLM providers and deterministic fallback failed to compile rule");
-  })();
-
   // Register promise while running, then clean up inFlightCompiles once settled
+  const promise = compileSingleUncached(text, providers, budgetMs);
   inFlightCompiles.set(text, promise);
   try {
     return await promise;
@@ -123,7 +186,39 @@ export function createRuleCompiler(env = process.env) {
       // Disabled rules are skipped completely (Rule Language §1.2)
       const enabledRules = (ruleset.rules || []).filter((r) => r.enabled === true);
 
-      // Compile all enabled rules concurrently, each racing the configured providers
+      // Deduplicate uncached rule texts not already compiling
+      const uniqueUncached = [];
+      const seenUncached = new Set();
+      for (const r of enabledRules) {
+        if (!ruleTextCache.has(r.text) && !inFlightCompiles.has(r.text) && !seenUncached.has(r.text)) {
+          seenUncached.add(r.text);
+          uniqueUncached.push(r.text);
+        }
+      }
+
+      // Batch compile when 2+ uncached rules arrive together to stay well under Groq TPM limits
+      if (uniqueUncached.length > 1 && providers.length > 0) {
+        const batchStartMs = Date.now();
+        const batchBudget = Math.min(budgetMs, 4500);
+        const batchPromise = compileRuleBatch(uniqueUncached, providers, batchBudget);
+
+        for (const text of uniqueUncached) {
+          const textPromise = batchPromise
+            .then(
+              (compiledMap) => compiledMap.get(text),
+              () => {
+                const remaining = Math.max(500, budgetMs - (Date.now() - batchStartMs));
+                return compileSingleUncached(text, providers, remaining);
+              }
+            )
+            .finally(() => {
+              inFlightCompiles.delete(text);
+            });
+          inFlightCompiles.set(text, textPromise);
+        }
+      }
+
+      // Compile/resolve all enabled rules concurrently
       const compiledRules = await Promise.all(
         enabledRules.map(async (r) => {
           const compiledBody = await compileRuleText(r.text, providers, budgetMs);

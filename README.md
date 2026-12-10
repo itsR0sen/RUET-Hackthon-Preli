@@ -262,8 +262,8 @@ When `SESSION_START` or `RULES_UPDATE` arrives, disabled rules (`enabled: false`
    - `inFlightCompiles`: Concurrent sessions compiling the same rule text await the same Promise instead of duplicating API calls.
 2. **Parallel Multi-Provider LLM Race (`src/compiler/providers.js`):**
    - Races up to 3 configured LLM providers simultaneously via `Promise.any`, bounded by a single `AbortController` timeout (`LLM_TOTAL_BUDGET_MS`, default `5500ms`) to guarantee the 8-second request limit:
-     - **Gemini:** `gemini-4-hydrogen` (`thinkingLevel: MEDIUM`, `temperature: 0`, `responseMimeType: "application/json"`)
-     - **Groq Slot A:** `llama-3.3-70b-versatile` (`temperature: 0`, `response_format: { type: "json_object" }`)
+     - **Gemini:** `gemini-3.6-flash` (`thinkingLevel: MINIMAL`, `temperature: 0`, `responseMimeType: "application/json"`)
+     - **Groq Slot A:** `qwen/qwen3.8-27b` (`temperature: 0`, `response_format: { type: "json_object" }`)
      - **Groq Slot B:** `openai/gpt-oss-120b` (`temperature: 0`, `response_format: { type: "json_object" }`)
    - The system prompt (`src/compiler/keywordCatalog.js`) embeds the full Keyword Table, exact `{N}` window allowlists, all *Rule Language §1.7* wording rules (strict boundaries, strict types, negation, lists, empty lists, intentionally undefined facts), and few-shot examples.
    - As soon as the first provider returns valid JSON passing `validateAst()`, it wins and all slower in-flight provider requests are aborted immediately.
@@ -372,11 +372,11 @@ Copy `.env.example` to `.env` and configure your provider API keys:
 |---|---|---|
 | `PORT` | `3000` | HTTP listen port (`0.0.0.0`). |
 | `GEMINI_API_KEY` | — | Google Gemini API key. Omit or leave placeholder to disable Gemini slot. |
-| `GEMINI_MODEL` | `gemini-4-hydrogen` | Gemini model ID (set to `off`/`none`/`disabled` to disable slot). |
-| `GEMINI_THINKING` | `MEDIUM` | Gemini thinking level (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`). |
+| `GEMINI_MODEL` | `gemini-3.6-flash` | Gemini model ID (set to `off`/`none`/`disabled` to disable slot). |
+| `GEMINI_THINKING` | `MINIMAL` | Gemini thinking level (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`). |
 | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com` | Optional Gemini API base URL override. |
 | `GROQ_API_KEY` | — | Shared Groq API key used by Groq slots A and B. |
-| `GROQ_MODEL_A` | `llama-3.3-70b-versatile` | First Groq model in the parallel compiler race (`off` to disable). |
+| `GROQ_MODEL_A` | `qwen/qwen3.8-27b` | First Groq model in the parallel compiler race (`off` to disable). |
 | `GROQ_MODEL_B` | `openai/gpt-oss-120b` | Second Groq model in the parallel compiler race (`off` to disable). |
 | `GROQ_API_KEY_A` | *(falls back to `GROQ_API_KEY`)* | Optional dedicated Groq API key for Slot A. |
 | `GROQ_API_KEY_B` | *(falls back to `GROQ_API_KEY`)* | Optional dedicated Groq API key for Slot B. |

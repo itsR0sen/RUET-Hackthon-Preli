@@ -218,10 +218,10 @@ function matchFact(subjectText) {
   if (/dhaka\s*hour|hour\s*(?:in|of)\s*dhaka|hour\s*when/.test(t)) return "txn.hour";
   if (/percentage\s*of.*monthly|amount.*monthly\s*average/.test(t)) return "txn.amount_pct_of_monthly_avg";
   if (/home\s*(?:city|district|geo)|usual\s*city/.test(t) && /same|match|is\s*the|whether/.test(t)) return "txn.geo_is_home";
-  if (/confirmed\s*(?:as\s*a\s*)?fraud/.test(t)) return "counterparty.confirmed_fraud";
+  if (/confirmed\s+(?:(?:this|the)\s+payee\s+)?(?:as\s+a\s+)?fraud/i.test(t)) return "counterparty.confirmed_fraud";
   if (/added.*beneficiary|beneficiary.*minutes/.test(t)) return "counterparty.mins_since_beneficiary_add";
   if (/days\s*ago.*first\s*paid|first\s*paid.*days/.test(t)) return "counterparty.first_seen_days";
-  if (/whether\s*the\s*payee\s*is\s*new|never\s*paid\s*before/.test(t)) return "counterparty.is_new";
+  if (/whether\s*(?:the\s*)?payee\s*is\s*new|never\s*paid\s*before|payee\s+is\s+new/i.test(t)) return "counterparty.is_new";
 
   // --- Event fields ---
   if (/\bamount\b/.test(t)) return "event.amount";
@@ -295,7 +295,10 @@ function parseLeaf(maskedClause, quotes, parens, lists) {
     return { fact: "event.customer.age_band", op: "eq", value: ageRange[1] };
   }
 
-  if (/\bconfirmed\s+(?:as\s+a\s+)?fraudster\b/i.test(fullReadable) && !/\b(?:equals|is\s+not|true|false)\b/i.test(fullReadable)) {
+  if (
+    /\bconfirmed\s+(?:(?:this|the)\s+payee\s+)?(?:as\s+a\s+)?fraudster\b/i.test(fullReadable) &&
+    !/\b(?:equals|is\s+equal\s+to|is\s+not|true|false)\b/i.test(fullReadable)
+  ) {
     return { fact: "counterparty.confirmed_fraud", op: "eq", value: true };
   }
 
@@ -358,7 +361,10 @@ function parseLeaf(maskedClause, quotes, parens, lists) {
   if ((m = /^(.+?)\s+less\s+than\s+(-?\d+)\b(.*)$/i.exec(opSearch))) {
     return { fact: factFrom(`${m[1]} ${m[3]}`), op: "lt", value: Number(m[2]) };
   }
-  if ((m = /^(.+?)\s+(?:equals|is\s+equal\s+to|is)\s+(.+)$/i.exec(opSearch))) {
+  if ((m = /^(.+?)\s+(?:equals|is\s+equal\s+to)\s+(.+)$/i.exec(opSearch))) {
+    return { fact: factFrom(m[1]), op: "eq", value: parseLiteral(m[2], quotes) };
+  }
+  if ((m = /^(.+)\s+is\s+(.+)$/i.exec(opSearch))) {
     return { fact: factFrom(m[1]), op: "eq", value: parseLiteral(m[2], quotes) };
   }
 
