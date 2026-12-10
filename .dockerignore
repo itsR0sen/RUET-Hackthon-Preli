@@ -1,0 +1,10 @@
+node_modules
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+development
+skills
+problem_set
+*.log
